@@ -2,7 +2,7 @@ workflows:
   orbit-ios:
     name: ORBIT iOS — Mac M2
     instance_type: mac_mini_m2
-    max_build_duration: 60
+    max_build_duration: 90
     environment:
       xcode: 26.5
       groups:
@@ -19,9 +19,15 @@ workflows:
           source: true
       cancel_previous_builds: true
     scripts:
+      - name: Prepare build directories
+        script: |
+          set -euo pipefail
+          mkdir -p "$CM_BUILD_DIR/build"
+
       - name: Configure Mapbox package access
         script: |
-          if [ -z "$MAPBOX_DOWNLOADS_TOKEN" ]; then
+          set -euo pipefail
+          if [ -z "${MAPBOX_DOWNLOADS_TOKEN:-}" ]; then
             echo "MAPBOX_DOWNLOADS_TOKEN is missing. Add it to the mapbox_credentials group in Codemagic."
             exit 1
           fi
@@ -30,54 +36,77 @@ workflows:
 
       - name: Show Xcode and available simulators
         script: |
+          set -euo pipefail
           xcodebuild -version
           xcrun simctl list devices available
 
       - name: Resolve Swift packages
         script: |
+          set -euo pipefail
           xcodebuild -resolvePackageDependencies \
             -project "$XCODE_PROJECT" \
             -scheme "$XCODE_SCHEME"
 
       - name: Build iOS Simulator app
         script: |
-          set -o pipefail
+          set -euo pipefail
+          mkdir -p "$CM_BUILD_DIR/build"
           xcodebuild build \
             -project "$XCODE_PROJECT" \
             -scheme "$XCODE_SCHEME" \
             -configuration Debug \
             -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath "$CM_BUILD_DIR/build/DerivedData" \
-            CODE_SIGNING_ALLOWED=NO | tee "$CM_BUILD_DIR/build/simulator-build.log"
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$CM_BUILD_DIR/build/simulator-build.log"
 
-      - name: Run unit and UI tests
+      - name: Archive and package unsigned iOS IPA
         script: |
-          set -o pipefail
-          xcodebuild test \
-            -project "$XCODE_PROJECT" \
-            -scheme "$XCODE_SCHEME" \
-            -configuration Debug \
-            -destination 'platform=iOS Simulator,name=iPhone 16' \
-            -derivedDataPath "$CM_BUILD_DIR/build/DerivedData" \
-            -parallel-testing-enabled NO \
-            -resultBundlePath "$CM_BUILD_DIR/build/ORBIT-Tests.xcresult" \
-            CODE_SIGNING_ALLOWED=NO | tee "$CM_BUILD_DIR/build/tests.log"
-
-      - name: Archive unsigned iOS app and package IPA
-        script: |
-          set -o pipefail
+          set -euo pipefail
+          mkdir -p "$CM_BUILD_DIR/build"
           xcodebuild archive \
             -project "$XCODE_PROJECT" \
             -scheme "$XCODE_SCHEME" \
             -configuration Release \
             -destination 'generic/platform=iOS' \
+            -derivedDataPath "$CM_BUILD_DIR/build/ArchiveDerivedData" \
             -archivePath "$CM_BUILD_DIR/build/ORBIT.xcarchive" \
-            CODE_SIGNING_ALLOWED=NO | tee "$CM_BUILD_DIR/build/archive.log"
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$CM_BUILD_DIR/build/archive.log"
+
           APP_PATH="$CM_BUILD_DIR/build/ORBIT.xcarchive/Products/Applications/ORBIT.app"
-          test -d "$APP_PATH"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Archive succeeded but ORBIT.app was not found at: $APP_PATH"
+            exit 1
+          fi
+
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PATH/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist"
+          rm -rf "$CM_BUILD_DIR/build/Payload"
           mkdir -p "$CM_BUILD_DIR/build/Payload"
           ditto "$APP_PATH" "$CM_BUILD_DIR/build/Payload/ORBIT.app"
           (cd "$CM_BUILD_DIR/build" && ditto -c -k --sequesterRsrc --keepParent Payload ORBIT-1.0.0-unsigned.ipa)
+          test -s "$CM_BUILD_DIR/build/ORBIT-1.0.0-unsigned.ipa"
+          echo "IPA created: $CM_BUILD_DIR/build/ORBIT-1.0.0-unsigned.ipa"
+
+      - name: Run unit and UI tests
+        script: |
+          set -euo pipefail
+          mkdir -p "$CM_BUILD_DIR/build"
+          DEVICE_ID="$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); devices=[x for group in d["devices"].values() for x in group if x.get("isAvailable") and x.get("name","").startswith("iPhone")]; print(devices[0]["udid"] if devices else "")')"
+          if [ -z "$DEVICE_ID" ]; then
+            echo "No available iPhone simulator was found."
+            xcrun simctl list devices available
+            exit 1
+          fi
+          echo "Testing on simulator: $DEVICE_ID"
+          xcodebuild test \
+            -project "$XCODE_PROJECT" \
+            -scheme "$XCODE_SCHEME" \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$DEVICE_ID" \
+            -derivedDataPath "$CM_BUILD_DIR/build/DerivedData" \
+            -parallel-testing-enabled NO \
+            -resultBundlePath "$CM_BUILD_DIR/build/ORBIT-Tests.xcresult" \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$CM_BUILD_DIR/build/tests.log"
 
     artifacts:
       - build/ORBIT-1.0.0-unsigned.ipa
