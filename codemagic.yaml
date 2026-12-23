@@ -1,0 +1,87 @@
+workflows:
+  orbit-ios:
+    name: ORBIT iOS — Mac M2
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: 16.4
+      groups:
+        - mapbox_credentials
+      vars:
+        XCODE_PROJECT: ORBIT/ios/ORBIT.xcodeproj
+        XCODE_SCHEME: ORBIT
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+          source: true
+      cancel_previous_builds: true
+    scripts:
+      - name: Configure Mapbox package access
+        script: |
+          if [ -z "$MAPBOX_DOWNLOADS_TOKEN" ]; then
+            echo "MAPBOX_DOWNLOADS_TOKEN is missing. Add it to the mapbox_credentials group in Codemagic."
+            exit 1
+          fi
+          printf 'machine api.mapbox.com\nlogin mapbox\npassword %s\n' "$MAPBOX_DOWNLOADS_TOKEN" > "$HOME/.netrc"
+          chmod 600 "$HOME/.netrc"
+
+      - name: Show Xcode and available simulators
+        script: |
+          xcodebuild -version
+          xcrun simctl list devices available
+
+      - name: Resolve Swift packages
+        script: |
+          xcodebuild -resolvePackageDependencies \
+            -project "$XCODE_PROJECT" \
+            -scheme "$XCODE_SCHEME"
+
+      - name: Build iOS Simulator app
+        script: |
+          set -o pipefail
+          xcodebuild build \
+            -project "$XCODE_PROJECT" \
+            -scheme "$XCODE_SCHEME" \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$CM_BUILD_DIR/build/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO | tee "$CM_BUILD_DIR/build/simulator-build.log"
+
+      - name: Run unit and UI tests
+        script: |
+          set -o pipefail
+          xcodebuild test \
+            -project "$XCODE_PROJECT" \
+            -scheme "$XCODE_SCHEME" \
+            -configuration Debug \
+            -destination 'platform=iOS Simulator,name=iPhone 16' \
+            -derivedDataPath "$CM_BUILD_DIR/build/DerivedData" \
+            -parallel-testing-enabled NO \
+            -resultBundlePath "$CM_BUILD_DIR/build/ORBIT-Tests.xcresult" \
+            CODE_SIGNING_ALLOWED=NO | tee "$CM_BUILD_DIR/build/tests.log"
+
+      - name: Archive unsigned iOS app and package IPA
+        script: |
+          set -o pipefail
+          xcodebuild archive \
+            -project "$XCODE_PROJECT" \
+            -scheme "$XCODE_SCHEME" \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$CM_BUILD_DIR/build/ORBIT.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO | tee "$CM_BUILD_DIR/build/archive.log"
+          APP_PATH="$CM_BUILD_DIR/build/ORBIT.xcarchive/Products/Applications/ORBIT.app"
+          test -d "$APP_PATH"
+          mkdir -p "$CM_BUILD_DIR/build/Payload"
+          ditto "$APP_PATH" "$CM_BUILD_DIR/build/Payload/ORBIT.app"
+          (cd "$CM_BUILD_DIR/build" && ditto -c -k --sequesterRsrc --keepParent Payload ORBIT-1.0.0-unsigned.ipa)
+
+    artifacts:
+      - build/ORBIT-1.0.0-unsigned.ipa
+      - build/ORBIT.xcarchive
+      - build/DerivedData/Build/Products/Debug-iphonesimulator/ORBIT.app
+      - build/*.log
+      - build/ORBIT-Tests.xcresult
