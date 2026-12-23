@@ -1,0 +1,153 @@
+name: ORBIT iOS CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ORBIT/ios/**"
+      - "ORBIT/ci/**"
+      - "ORBIT/backend/**"
+      - ".github/workflows/ios.yml"
+  pull_request:
+    paths:
+      - "ORBIT/ios/**"
+      - "ORBIT/ci/**"
+      - "ORBIT/backend/**"
+      - ".github/workflows/ios.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: orbit-ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend-tests:
+    name: Backend tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: ORBIT/backend/requirements.txt
+      - name: Install dependencies
+        working-directory: ORBIT/backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Run backend tests
+        working-directory: ORBIT/backend
+        run: pytest -q
+
+  ios-build-and-test:
+    name: iOS build, tests and unsigned package
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Configure Mapbox package access
+        env:
+          MAPBOX_DOWNLOADS_TOKEN: ${{ secrets.MAPBOX_DOWNLOADS_TOKEN }}
+        run: |
+          if [ -z "$MAPBOX_DOWNLOADS_TOKEN" ]; then
+            echo "::error::Missing MAPBOX_DOWNLOADS_TOKEN. Add a Mapbox secret token with Downloads:Read permission in Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+          printf 'machine api.mapbox.com\nlogin mapbox\npassword %s\n' "$MAPBOX_DOWNLOADS_TOKEN" > "$HOME/.netrc"
+          chmod 600 "$HOME/.netrc"
+
+      - name: Select installed Xcode
+        run: python3 ORBIT/ci/select_xcode.py >> "$GITHUB_ENV"
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun simctl list devices available
+
+      - name: Resolve Swift packages
+        working-directory: ORBIT/ios
+        run: xcodebuild -resolvePackageDependencies -project ORBIT.xcodeproj -scheme ORBIT
+
+      - name: Build iOS Simulator app
+        working-directory: ORBIT/ios
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project ORBIT.xcodeproj \
+            -scheme ORBIT \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/ORBIT-DerivedData" \
+            CODE_SIGNING_ALLOWED=NO | tee "$RUNNER_TEMP/ORBIT-simulator-build.log"
+
+      - name: Select an available iPhone simulator
+        run: python3 ORBIT/ci/select_simulator.py >> "$GITHUB_ENV"
+
+      - name: Run unit and UI tests
+        working-directory: ORBIT/ios
+        run: |
+          set -o pipefail
+          xcodebuild test \
+            -project ORBIT.xcodeproj \
+            -scheme ORBIT \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
+            -parallel-testing-enabled NO \
+            -resultBundlePath "$RUNNER_TEMP/ORBIT-Tests.xcresult" \
+            CODE_SIGNING_ALLOWED=NO | tee "$RUNNER_TEMP/ORBIT-tests.log"
+
+      - name: Archive for generic iOS device (unsigned)
+        working-directory: ORBIT/ios
+        run: |
+          set -o pipefail
+          xcodebuild archive \
+            -project ORBIT.xcodeproj \
+            -scheme ORBIT \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/ORBIT.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO | tee "$RUNNER_TEMP/ORBIT-archive.log"
+          test -d "$RUNNER_TEMP/ORBIT.xcarchive/Products/Applications/ORBIT.app"
+
+      - name: Package unsigned IPA and simulator app
+        run: |
+          mkdir -p "$RUNNER_TEMP/Payload"
+          ditto "$RUNNER_TEMP/ORBIT.xcarchive/Products/Applications/ORBIT.app" "$RUNNER_TEMP/Payload/ORBIT.app"
+          ditto -c -k --sequesterRsrc --keepParent "$RUNNER_TEMP/Payload" "$RUNNER_TEMP/ORBIT-1.0.0-unsigned.ipa"
+          SIM_APP="$RUNNER_TEMP/ORBIT-DerivedData/Build/Products/Debug-iphonesimulator/ORBIT.app"
+          test -d "$SIM_APP"
+          ditto -c -k --sequesterRsrc --keepParent "$SIM_APP" "$RUNNER_TEMP/ORBIT-1.0.0-simulator.zip"
+
+      - name: Upload iOS build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ORBIT-1.0.0-iOS-builds
+          path: |
+            ${{ runner.temp }}/ORBIT-1.0.0-unsigned.ipa
+            ${{ runner.temp }}/ORBIT-1.0.0-simulator.zip
+            ${{ runner.temp }}/ORBIT.xcarchive
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload test results and build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ORBIT-iOS-diagnostics
+          path: |
+            ${{ runner.temp }}/ORBIT-Tests.xcresult
+            ${{ runner.temp }}/ORBIT-simulator-build.log
+            ${{ runner.temp }}/ORBIT-tests.log
+            ${{ runner.temp }}/ORBIT-archive.log
+          if-no-files-found: warn
+          retention-days: 14
